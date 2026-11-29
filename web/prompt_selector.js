@@ -254,6 +254,14 @@ function installEditor(node) {
         transaction({ ...state, entries: state.entries.filter((entry) => entry.id !== selected.id),
             deleted: selected, selected_id: null, draft: emptyState().draft }, "삭제했습니다. ‘삭제 복구’로 마지막 항목을 되돌릴 수 있습니다.");
     }, "ps-danger");
+    const removeAll = button(actions, "전체 삭제", () => {
+        if (!state.entries.length) return;
+        if (!window.confirm(`저장된 프롬프트 ${state.entries.length}개를 모두 삭제할까요?
+검색·즐겨찾기 필터와 관계없이 같은 워크플로의 공유 목록 전체가 삭제됩니다.
+현재 노드의 미저장 편집 내용도 비워집니다. ‘삭제 복구’로는 되돌릴 수 없으니 필요하면 먼저 JSON으로 내보내세요.`)) return;
+        transaction(emptyState(), "저장된 프롬프트를 모두 삭제했습니다. 보관하려면 워크플로도 저장하세요.");
+    }, "ps-danger");
+    removeAll.title = "검색·즐겨찾기 필터와 관계없이 공유 목록의 모든 프롬프트 삭제";
     const restore = button(files, "삭제 복구", () => {
         const restored = { ...state.deleted, name: uniqueName(state.entries, state.deleted.name) };
         transaction({ ...state, entries: [...state.entries, restored], deleted: null }, "삭제한 항목을 목록에 복구했습니다.");
@@ -302,6 +310,7 @@ function installEditor(node) {
         favorite.textContent = selected?.favorite ? "★ 즐겨찾기" : "☆ 즐겨찾기";
         favorite.setAttribute("aria-pressed", String(Boolean(selected?.favorite)));
         remove.disabled = !selected;
+        removeAll.disabled = state.entries.length === 0;
         restore.disabled = !state.deleted;
         update.disabled = !selected;
         update.textContent = selected && isDirty(state) ? "수정 *" : "수정";
