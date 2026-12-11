@@ -29,6 +29,77 @@ function element(tag, className, text) {
     return item;
 }
 
+function addClass(item, className) {
+    if (item.classList?.add) item.classList.add(className);
+    else if (!String(item.className || "").split(/\s+/).includes(className)) {
+        item.className = `${item.className || ""} ${className}`.trim();
+    }
+}
+
+// Create the prompt textarea through ComfyWidgets.STRING on a detached proxy host so
+// autocomplete extensions (e.g. Autocomplete-Plus, pysssss) attach without altering node.widgets.
+function createPromptEditor(node, placeholder) {
+    const comfyWidgets = globalThis.comfyAPI?.widgets?.ComfyWidgets;
+    if (typeof comfyWidgets?.STRING === "function") {
+        let capturedWidget = null;
+        try {
+            const host = new Proxy(node, {
+                get(target, prop, receiver) {
+                    if (prop === "addDOMWidget") {
+                        return (name, type, item, options = {}) => {
+                            capturedWidget = {
+                                name, type, element: item, value: "",
+                                options: { ...options, serialize: false },
+                                draw() {},
+                                computeSize: () => [0, 0],
+                            };
+                            return capturedWidget;
+                        };
+                    }
+                    if (prop === "addWidget") {
+                        return (type, name, value, callback, options = {}) => {
+                            capturedWidget = {
+                                type, name, value, callback,
+                                options: { ...options, serialize: false },
+                                draw() {},
+                                computeSize: () => [0, 0],
+                            };
+                            return capturedWidget;
+                        };
+                    }
+                    const value = Reflect.get(target, prop, target);
+                    return typeof value === "function" ? value.bind(target) : value;
+                },
+            });
+            const result = comfyWidgets.STRING.call(
+                comfyWidgets,
+                host,
+                "prompt",
+                ["STRING", { default: "", multiline: true, dynamicPrompts: false, placeholder }],
+                app,
+            );
+            const widget = result?.widget ?? capturedWidget;
+            const inputEl = [widget?.element, widget?.inputEl].find(
+                (item) => String(item?.tagName || item?.tag || "").toUpperCase() === "TEXTAREA",
+            );
+            if (inputEl) {
+                addClass(inputEl, "comfy-multiline-input");
+                inputEl.placeholder = placeholder;
+                inputEl.spellcheck = false;
+                return { editor: inputEl, widget };
+            }
+            capturedWidget?.onRemove?.();
+        } catch (error) {
+            try { capturedWidget?.onRemove?.(); } catch {}
+            console.warn("[PromptSelector] Falling back to standard textarea:", error);
+        }
+    }
+    const editor = element("textarea", "comfy-multiline-input");
+    editor.placeholder = placeholder;
+    editor.spellcheck = false;
+    return { editor, widget: null };
+}
+
 function resizeHandle(node, target, property, minimum, label) {
     const handle = element("div", "ps-resizer");
     handle.tabIndex = 0;
@@ -157,9 +228,7 @@ function installEditor(node) {
     tagsInput.placeholder = "쉼표로 구분: 카메라, 인물, 배경";
     tagsLabel.append(tagsInput);
     const editorLabel = element("label", "ps-editor-label", "프롬프트 · 아래 내용이 그대로 출력됩니다");
-    const editor = element("textarea");
-    editor.placeholder = "프롬프트를 입력하거나 목록에서 선택하세요.";
-    editor.spellcheck = false;
+    const { editor, widget: editorWidget } = createPromptEditor(node, "프롬프트를 입력하거나 목록에서 선택하세요.");
     editorLabel.append(editor);
     const actions = element("div", "ps-actions");
     const files = element("div", "ps-actions ps-footer");
@@ -209,12 +278,20 @@ function installEditor(node) {
         if (text) message(text);
     }
 
+    function syncEditorValue() {
+        if (invalid || !state) return;
+        if (editorWidget && editorWidget.value !== editor.value) editorWidget.value = editor.value;
+        if (editor.value !== state.draft.text) {
+            transaction({ ...state, draft: { ...state.draft, text: editor.value } });
+        }
+    }
+
     function button(parent, label, handler, className = "") {
         const item = element("button", className, label);
         item.type = "button";
         item.addEventListener("click", () => {
             if (invalid) return;
-            try { handler(); } catch (error) { message(error.message, true); }
+            try { syncEditorValue(); handler(); } catch (error) { message(error.message, true); }
         });
         parent.append(item);
         return item;
@@ -305,6 +382,7 @@ function installEditor(node) {
         if (nameInput.value !== state.draft.name) nameInput.value = state.draft.name;
         if (tagsInput.value !== state.draft.tags) tagsInput.value = state.draft.tags;
         if (editor.value !== state.draft.text) editor.value = state.draft.text;
+        if (editorWidget && editorWidget.value !== editor.value) editorWidget.value = editor.value;
         const selected = selectedEntry(state);
         favorite.disabled = !selected;
         favorite.textContent = selected?.favorite ? "★ 즐겨찾기" : "☆ 즐겨찾기";
@@ -370,8 +448,11 @@ function installEditor(node) {
         if (!discardAllowed()) { renderList(); return; }
         transaction({ ...state, selected_id: next.id, draft: draftOf(next) });
     });
-    for (const [input, field] of [[nameInput, "name"], [tagsInput, "tags"], [editor, "text"]]) {
+    for (const [input, field] of [[nameInput, "name"], [tagsInput, "tags"]]) {
         input.addEventListener("input", () => transaction({ ...state, draft: { ...state.draft, [field]: input.value } }));
+    }
+    for (const eventName of ["input", "change", "blur", "keyup"]) {
+        editor.addEventListener(eventName, syncEditorValue);
     }
     fileInput.addEventListener("change", async () => {
         const file = fileInput.files?.[0];
@@ -390,12 +471,18 @@ function installEditor(node) {
         } catch (error) { message(`가져오기 실패: ${error.message}`, true); }
     });
     root.addEventListener("keydown", (event) => {
-        // Keep text editing shortcuts away from canvas delete/copy/paste handlers.
-        event.stopPropagation();
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
             event.preventDefault();
+            event.stopPropagation();
             save.click();
+            return;
         }
+        // Allow Alt-based extension shortcuts (e.g. Alt+Shift+F prompt formatting) to reach ComfyUI.
+        if (event.target === editor && event.altKey && !event.ctrlKey && !event.metaKey) {
+            return;
+        }
+        // Keep text editing shortcuts away from canvas delete/copy/paste handlers.
+        event.stopPropagation();
     });
     root.addEventListener("wheel", (event) => event.stopPropagation(), { passive: true });
     // Frontend 1.52.7 reuses stale Vue DOM on undo unless this UI-only render key changes.
@@ -420,6 +507,17 @@ function installEditor(node) {
         const result = previousAdded?.apply(this, args);
         scheduleJoin(this.graph);
         return result;
+    };
+    let editorWidgetRemoved = false;
+    const previousRemoved = node.onRemoved;
+    node.onRemoved = function (...args) {
+        if (!editorWidgetRemoved) {
+            editorWidgetRemoved = true;
+            try { editorWidget?.onRemove?.(); } catch (error) {
+                console.warn("[PromptSelector] Error removing prompt editor widget:", error);
+            }
+        }
+        return previousRemoved?.apply(this, args);
     };
     node.setSize([Math.max(node.size[0], 450), Math.max(node.size[1], 745)]);
     controllers.set(node, { reload, read: () => invalid ? null : state, write });
